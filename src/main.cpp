@@ -124,7 +124,7 @@ String statusMsg = "READY";
 
 // Живые измерения
 float v_raw = 0, v_real = 0, current_A = 0;
-float esr_mOhm = 0, v_leak_drop = 0;
+float esr_mOhm = 0, v_leak_drop = 0, v_rest_start = 0;
 
 // Счетчики ЗАРЯДА в окне (Cap End -> Cap Start)
 float cap_chg_F = 0, energy_chg_mWh = 0;
