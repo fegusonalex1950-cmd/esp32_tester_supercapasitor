@@ -4,7 +4,7 @@
 #include <INA226.h>
 #include <LovyanGFX.hpp>
 
-// ================= НАСТРОЙКИ ПИНОВ (ИЗ РАБОЧЕГО КОНФИГА) =================
+// ================= НАСТРОЙКИ ПИНОВ =================
 #define PIN_RELAY_CHG   1
 #define PIN_RELAY_DIS   2
 
@@ -16,7 +16,7 @@
 #define INA_SDA         7
 #define INA_SCL         15
 
-// Шина I2C #0 (LovyanGFX) для тачскрина FT6336U (адрес 0x38)
+// Шина I2C #0 (LovyanGFX) для тачскрина FT6336U (0x38)
 #define CTP_SDA         18
 #define CTP_SCL         3
 #define CTP_RST         8
@@ -30,11 +30,11 @@
 #define LCD_SCK         10
 #define LCD_MISO        9
 
-// ================= КОНФИГУРАЦИЯ LOVYANGFX (ST7796 + FT6336U) =================
+// ================= КОНФИГУРАЦИЯ LOVYANGFX =================
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ST7796  _panel_instance;
   lgfx::Bus_SPI       _bus_instance;
-  lgfx::Touch_FT5x06  _touch_instance; // FT6336U полностью совместим с FT5x06
+  lgfx::Touch_FT5x06  _touch_instance;
 
 public:
   LGFX(void) {
@@ -67,8 +67,8 @@ public:
       cfg.dummy_read_pixel = 8;
       cfg.dummy_read_bits  = 1;
       cfg.readable         = true;
-      cfg.invert           = true;  // invert_colors: true из вашего конфига
-      cfg.rgb_order        = false; // color_order: bgr
+      cfg.invert           = true;
+      cfg.rgb_order        = false;
       cfg.dlen_16bit       = false;
       cfg.bus_shared       = false;
       _panel_instance.config(cfg);
@@ -84,7 +84,7 @@ public:
       cfg.bus_shared = false;
       cfg.offset_rotation = 0;
       cfg.i2c_port   = 0;
-      cfg.i2c_addr   = 0x38; // Точный адрес FT6336U из вашего конфига!
+      cfg.i2c_addr   = 0x38;
       cfg.pin_sda    = CTP_SDA;
       cfg.pin_scl    = CTP_SCL;
       cfg.freq       = 400000;
@@ -110,32 +110,47 @@ struct Settings {
   float v_win_lo   = 1.00f;    // Нижняя граница окна замера емкости (В)
 } cfg;
 
-// ================= ЛОГИКА OPEN GREEN ENERGY =================
+// ================= СОСТОЯНИЯ И ДАННЫЕ =================
 enum Mode { MODE_IDLE, MODE_CHARGE, MODE_DISCHARGE, MODE_ANALYZE, MODE_IR_ONLY };
-enum AnalyzeStage { STAGE_NONE, STAGE_CHG, STAGE_REST, STAGE_DIS, STAGE_DONE };
+enum AnalyzeStage { STAGE_NONE, STAGE_CHG, STAGE_REST, STAGE_DIS };
 
 Mode currentMode = MODE_IDLE;
 AnalyzeStage analyzeStage = STAGE_NONE;
-int activeTab = 0; // 0 = Главный экран, 1 = Настройки, 2 = Итоговый отчет
+int activeTab = 0; // 0 = Тестер, 1 = Настройки, 2 = Итоговый отчет
 
 bool inaFound = false;
+bool relayFault = false;
 String statusMsg = "READY";
 
-// Измерения
+// Живые измерения
 float v_raw = 0, v_real = 0, current_A = 0;
-float cap_F = 0, esr_mOhm = 0, energy_mWh = 0, energy_J = 0;
-float v_rest_start = 0, v_leak_drop = 0;
-bool windowActive = false;
-double charge_As = 0;
-double energy_Ws = 0;
-float v_win_actual_start = 0;
+float esr_mOhm = 0, v_leak_drop = 0;
+
+// Счетчики ЗАРЯДА в окне (Cap End -> Cap Start)
+float cap_chg_F = 0, energy_chg_mWh = 0;
+bool chgWinActive = false;
+double chg_As = 0, chg_Ws = 0;
+float v_chg_win_start = 0;
+
+// Счетчики РАЗРЯДА в окне (Cap Start -> Cap End)
+float cap_dis_F = 0, energy_dis_mWh = 0, energy_dis_J = 0;
+bool disWinActive = false;
+double dis_As = 0, dis_Ws = 0;
+float v_dis_win_start = 0;
+
+// Переменные для замера ESR при включении реле (для механических реле)
+float v_before_relay = 0;
+bool esrStepPending = false;
+unsigned long relaySwitchMs = 0;
+
+// Таймеры
 unsigned long lastSampleMs = 0;
 unsigned long testStartMs = 0;
 unsigned long testDurationSec = 0;
 unsigned long restStartMs = 0;
 int lowCurrentTicks = 0;
 
-// График кривой напряжения (220 точек)
+// График напряжения (220 точек)
 #define GRAPH_POINTS 220
 float graphData[GRAPH_POINTS];
 int graphCount = 0;
@@ -183,7 +198,9 @@ void stopAll(bool showReport = false) {
   }
   currentMode = MODE_IDLE;
   analyzeStage = STAGE_NONE;
-  windowActive = false;
+  chgWinActive = false;
+  disWinActive = false;
+  esrStepPending = false;
   if (showReport) {
     activeTab = 2;
   }
@@ -201,25 +218,25 @@ float readCurrent() {
   return (fabs(curr) < 0.015f) ? 0.0f : curr;
 }
 
-// Усредненный многоимпульсный замер DC-ESR (5 импульсов по методике OGE)
-void measureMultiPulseESR() {
+// Замер DC-ESR адаптированный под МЕХАНИЧЕСКИЕ РЕЛЕ (импульсы по 150 мс)
+void measureMechanicalRelayESR() {
   if (!inaFound) { statusMsg = "NO INA226"; return; }
   bool wasChg = (digitalRead(PIN_RELAY_CHG) == RELAY_ON);
   bool wasDis = (digitalRead(PIN_RELAY_DIS) == RELAY_ON);
   setRelays(false, false);
-  delay(40);
+  delay(150); // Ждем размыкания контактов
 
   float sum_esr = 0;
   int valid_samples = 0;
 
-  for (int k = 0; k < 5; k++) {
+  for (int k = 0; k < 3; k++) {
     float v0 = readVoltage();
     setRelays(false, true);
-    delay(8);
+    delay(150); // 150 мс: реле гарантированно сработало и прошел дребезг
     float v1 = readVoltage();
     float i1 = fabs(readCurrent());
     setRelays(false, false);
-    delay(25);
+    delay(150);
 
     if (i1 > 0.05f && v0 > v1) {
       float r_tot_mOhm = ((v0 - v1) / i1) * 1000.0f;
@@ -245,16 +262,24 @@ void pushGraphPoint(float v) {
 
 void startMode(Mode m) {
   stopAll(false);
-  float v_check = readVoltage();
+  if (!inaFound) { statusMsg = "NO INA226!"; return; }
 
+  // Защита от залипания реле (из вашего конфига ESPHome)
+  delay(250);
+  if (fabs(readCurrent()) > 0.05f) {
+    relayFault = true;
+    statusMsg = "RELAY STUCK FAULT!";
+    return;
+  }
+  relayFault = false;
+
+  float v_check = readVoltage();
   if ((m == MODE_DISCHARGE || m == MODE_IR_ONLY) && v_check < 0.15f) {
     statusMsg = "NO CAP DETECTED!";
     return;
   }
 
-  cap_F = 0; esr_mOhm = 0; energy_mWh = 0; energy_J = 0; v_leak_drop = 0;
-  charge_As = 0; energy_Ws = 0;
-  windowActive = false;
+  esr_mOhm = 0; v_leak_drop = 0;
   graphCount = 0;
   lowCurrentTicks = 0;
   testStartMs = millis();
@@ -263,19 +288,31 @@ void startMode(Mode m) {
 
   if (m == MODE_IR_ONLY) {
     statusMsg = "MEASURING ESR...";
-    measureMultiPulseESR();
+    measureMechanicalRelayESR();
     statusMsg = "ESR DONE";
     activeTab = 2;
   } else if (m == MODE_CHARGE) {
+    cap_chg_F = 0; energy_chg_mWh = 0; chg_As = 0; chg_Ws = 0; chgWinActive = false;
+    v_before_relay = v_check;
+    esrStepPending = true;
+    relaySwitchMs = millis();
     currentMode = MODE_CHARGE;
     statusMsg = "CHARGING...";
     setRelays(true, false);
   } else if (m == MODE_DISCHARGE) {
-    statusMsg = "DISCHARGING...";
-    measureMultiPulseESR();
+    cap_dis_F = 0; energy_dis_mWh = 0; energy_dis_J = 0; dis_As = 0; dis_Ws = 0; disWinActive = false;
+    v_before_relay = v_check;
+    esrStepPending = true;
+    relaySwitchMs = millis();
     currentMode = MODE_DISCHARGE;
+    statusMsg = "DISCHARGING...";
     setRelays(false, true);
   } else if (m == MODE_ANALYZE) {
+    cap_chg_F = 0; energy_chg_mWh = 0; chg_As = 0; chg_Ws = 0; chgWinActive = false;
+    cap_dis_F = 0; energy_dis_mWh = 0; energy_dis_J = 0; dis_As = 0; dis_Ws = 0; disWinActive = false;
+    v_before_relay = v_check;
+    esrStepPending = true;
+    relaySwitchMs = millis();
     currentMode = MODE_ANALYZE;
     analyzeStage = STAGE_CHG;
     statusMsg = "ANALYZE: 1.CHG";
@@ -300,31 +337,28 @@ void drawGraphBox() {
 
   float maxV = max(3.0f, cfg.v_max_chg + 0.2f);
   int y_hi = gy + gh - (int)((cfg.v_win_hi / maxV) * (gh - 6)) - 3;
-  int y_lo = gy + gh - (int)((cfg.v_win_lo / maxV) * (gh - 6)) - 3;
-  if (y_hi > gy && y_hi < gy + gh) lcd.drawFastHLine(gx + 1, y_hi, gw - 2, 0x03E0);
-  if (y_lo > gy && y_lo < gy + gh) lcd.drawFastHLine(gx + 1, y_lo, gw - 2, 0x8000);
-
-  if (graphCount > 1) {
-    for (int i = 1; i < graphCount; i++) {
-      int x0 = gx + 4 + ((i - 1) * (gw - 8)) / GRAPH_POINTS;
-      int x1 = gx + 4 + (i * (gw - 8)) / GRAPH_POINTS;
-      int y0 = gy + gh - 3 - (int)(constrain(graphData[i - 1] / maxV, 0.0f, 1.0f) * (gh - 6));
-      int y1 = gy + gh - 3 - (int)(constrain(graphData[i] / maxV, 0.0f, 1.0f) * (gh - 6));
-      lcd.drawLine(x0, y0, x1, y1, TFT_YELLOW);
-    }
-  }
+int y_lo = gy + gh - (int)((cfg.v_win_lo / maxV) * (gh - 6)) - 3;
+if (y_hi > gy && y_hi < gy + gh) lcd.drawFastHLine(gx + 1, y_hi, gw - 2, 0x03E0);
+if (y_lo > gy && y_lo < gy + gh) lcd.drawFastHLine(gx + 1, y_lo, gw - 2, 0x8000);
+if (graphCount > 1) {
+for (int i = 1; i < graphCount; i++) {
+int x0 = gx + 4 + ((i - 1) * (gw - 8)) / GRAPH_POINTS;
+int x1 = gx + 4 + (i * (gw - 8)) / GRAPH_POINTS;
+int y0 = gy + gh - 3 - (int)(constrain(graphData[i - 1] / maxV, 0.0f, 1.0f) * (gh - 6));
+int y1 = gy + gh - 3 - (int)(constrain(graphData[i] / maxV, 0.0f, 1.0f) * (gh - 6));
+lcd.drawLine(x0, y0, x1, y1, TFT_YELLOW);
 }
-
+}
+}
 void drawUI() {
-  lcd.fillScreen(TFT_BLACK);
-  drawButton(5,   5, 150, 34, "TESTER", activeTab == 0 ? TFT_BLUE : TFT_DARKGREY);
-  drawButton(165, 5, 150, 34, "SETUP",  activeTab == 1 ? TFT_BLUE : TFT_DARKGREY);
-  drawButton(325, 5, 150, 34, "REPORT", activeTab == 2 ? TFT_BLUE : TFT_DARKGREY);
-
-  if (activeTab == 0) {
-    lcd.drawRect(5, 48, 230, 135, TFT_DARKGREY);
-    drawGraphBox();
-    drawButton(5,   192, 110, 50, "CHARGE",  currentMode == MODE_CHARGE ? TFT_GREEN : 0x03E0);
+lcd.fillScreen(TFT_BLACK);
+drawButton(5,   5, 150, 34, "TESTER", activeTab == 0 ? TFT_BLUE : TFT_DARKGREY);
+drawButton(165, 5, 150, 34, "SETUP",  activeTab == 1 ? TFT_BLUE : TFT_DARKGREY);
+drawButton(325, 5, 150, 34, "REPORT", activeTab == 2 ? TFT_BLUE : TFT_DARKGREY);
+if (activeTab == 0) {
+lcd.drawRect(5, 48, 230, 135, TFT_DARKGREY);
+drawGraphBox();
+drawButton(5,   192, 110, 50, "CHARGE",  currentMode == MODE_CHARGE ? TFT_GREEN : 0x03E0);
 drawButton(125, 192, 110, 50, "DISCH",   currentMode == MODE_DISCHARGE ? TFT_ORANGE : 0x8200);
 drawButton(245, 192, 110, 50, "ANALYZE", currentMode == MODE_ANALYZE ? TFT_CYAN : 0x0410, TFT_BLACK);
 drawButton(365, 192, 110, 50, "IR TEST", 0x4208);
@@ -364,23 +398,27 @@ lcd.drawRect(5, 48, 470, 195, TFT_CYAN);
 lcd.setTextDatum(TL_DATUM);
 lcd.setFont(&fonts::FreeSansBold12pt7b);
 lcd.setTextColor(TFT_CYAN, TFT_BLACK);
-lcd.drawString("TEST COMPLETED - SUMMARY REPORT", 18, 56);
-char buf[64];
+lcd.drawString("SUMMARY REPORT & EFFICIENCY", 18, 54);
+char buf[68];
 lcd.setTextColor(TFT_GREEN, TFT_BLACK);
-snprintf(buf, sizeof(buf), "Capacity:    %.2f F", cap_F);
-lcd.drawString(buf, 18, 92);
+snprintf(buf, sizeof(buf), "C_chg: %.1f F   |   C_dis: %.1f F", cap_chg_F, cap_dis_F);
+lcd.drawString(buf, 18, 86);
 lcd.setTextColor(TFT_ORANGE, TFT_BLACK);
-snprintf(buf, sizeof(buf), "DC-ESR:      %.2f mOhm", esr_mOhm);
-lcd.drawString(buf, 18, 124);
+snprintf(buf, sizeof(buf), "DC-ESR: %.2f mOhm", esr_mOhm);
+lcd.drawString(buf, 18, 118);
+float eff = (energy_chg_mWh > 0.01f && energy_dis_mWh > 0.01f) ? (energy_dis_mWh / energy_chg_mWh) * 100.0f : 0.0f;
+lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
+snprintf(buf, sizeof(buf), "EFF (KPD): %.1f %%", eff);
+lcd.drawString(buf, 260, 118);
 lcd.setFont(&fonts::FreeSans9pt7b);
 lcd.setTextColor(TFT_WHITE, TFT_BLACK);
-snprintf(buf, sizeof(buf), "Energy: %.2f mWh (%.1f J)   Window: %.2f -> %.2f V", energy_mWh, energy_J, cfg.v_win_hi, cfg.v_win_lo);
-lcd.drawString(buf, 18, 160);
-snprintf(buf, sizeof(buf), "Duration: %lu sec   Self-Disch (5s): %.3f V", testDurationSec, v_leak_drop);
-lcd.drawString(buf, 18, 188);
-snprintf(buf, sizeof(buf), "Touch: FT6336U (0x38)   INA226: %s", inaFound ? "OK" : "NOT FOUND");
+snprintf(buf, sizeof(buf), "E_chg: %.2f mWh  |  E_dis: %.2f mWh (%.1f J)", energy_chg_mWh, energy_dis_mWh, energy_dis_J);
+lcd.drawString(buf, 18, 154);
+snprintf(buf, sizeof(buf), "Window: %.2f <-> %.2f V   Time: %lu s", cfg.v_win_lo, cfg.v_win_hi, testDurationSec);
+lcd.drawString(buf, 18, 182);
+snprintf(buf, sizeof(buf), "Self-Disch (5s rest): %.3f V", v_leak_drop);
 lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-lcd.drawString(buf, 18, 214);
+lcd.drawString(buf, 18, 210);
 drawButton(5, 250, 470, 62, "BACK TO TESTER", TFT_BLUE);
 }
 }
@@ -388,21 +426,21 @@ void updateLiveValues() {
 if (activeTab != 0) return;
 lcd.setTextDatum(TL_DATUM);
 lcd.setFont(&fonts::FreeSansBold12pt7b);
-char buf[40];
+char buf[48];
 lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
 snprintf(buf, sizeof(buf), "U: %.3f V  ", v_real);
 lcd.drawString(buf, 12, 54);
 lcd.setTextColor(TFT_CYAN, TFT_BLACK);
 snprintf(buf, sizeof(buf), "I: %.2f A   ", current_A);
 lcd.drawString(buf, 12, 82);
-lcd.setTextColor(TFT_GREEN, TFT_BLACK);
-snprintf(buf, sizeof(buf), "C: %.2f F   ", cap_F);
-lcd.drawString(buf, 12, 110);
 lcd.setFont(&fonts::FreeSans9pt7b);
+lcd.setTextColor(TFT_GREEN, TFT_BLACK);
+snprintf(buf, sizeof(buf), "Cch:%.1fF  Cds:%.1fF ", cap_chg_F, cap_dis_F);
+lcd.drawString(buf, 12, 112);
 lcd.setTextColor(TFT_ORANGE, TFT_BLACK);
-snprintf(buf, sizeof(buf), "ESR: %.1fmR  E:%.1fmWh", esr_mOhm, energy_mWh);
-lcd.drawString(buf, 12, 140);
-lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+snprintf(buf, sizeof(buf), "ESR: %.1fmR  E:%.1fmWh", esr_mOhm, (digitalRead(PIN_RELAY_CHG) == RELAY_ON) ? energy_chg_mWh : energy_dis_mWh);
+lcd.drawString(buf, 12, 138);
+lcd.setTextColor(relayFault ? TFT_RED : TFT_WHITE, TFT_BLACK);
 snprintf(buf, sizeof(buf), "%s            ", statusMsg.c_str());
 lcd.drawString(buf, 12, 162);
 }
@@ -437,6 +475,7 @@ else startMode(MODE_IR_ONLY);
 drawUI();
 } else if (y >= 250) {
 stopAll(false);
+relayFault = false;
 statusMsg = "STOPPED";
 drawUI();
 }
@@ -469,12 +508,10 @@ pinMode(PIN_RELAY_CHG, OUTPUT);
 pinMode(PIN_RELAY_DIS, OUTPUT);
 setRelays(false, false);
 loadSettings();
-// Внутренние подтяжки для тачскрина FT6336U (как в конфиге ESPHome)
 pinMode(CTP_SDA, INPUT_PULLUP);
 pinMode(CTP_SCL, INPUT_PULLUP);
 lcd.init();
 lcd.setRotation(1);
-// Инициализация INA226 на шине Wire1 (GPIO 7, 15) с внутренними подтяжками
 pinMode(INA_SDA, INPUT_PULLUP);
 pinMode(INA_SCL, INPUT_PULLUP);
 Wire1.begin(INA_SDA, INA_SCL, 400000);
@@ -497,6 +534,16 @@ float dt = (now - lastSampleMs) / 1000.0f;
 lastSampleMs = now;
 v_raw = readVoltage();
 current_A = readCurrent();
+// Автоматический расчет ESR через 180 мс после щелчка механического реле
+if (esrStepPending && (now - relaySwitchMs >= 180)) {
+esrStepPending = false;
+float i_abs = fabs(current_A);
+if (i_abs > 0.05f) {
+float dv = fabs(v_raw - v_before_relay);
+float r_tot_mOhm = (dv / i_abs) * 1000.0f;
+esr_mOhm = max(0.0f, r_tot_mOhm - cfg.wire_mOhm);
+}
+}
 // Компенсация падения напряжения на проводах
 if (digitalRead(PIN_RELAY_DIS) == RELAY_ON) {
 v_real = v_raw + fabs(current_A) * (cfg.wire_mOhm / 1000.0f);
@@ -510,55 +557,79 @@ lastGraphMs = now;
 pushGraphPoint(v_real);
 if (activeTab == 0) drawGraphBox();
 }
-// Логика заряда (отсечка по напряжению ИЛИ снижению тока в режиме CV)
-bool chargeFinished = false;
+// ================= ПРОЦЕСС ЗАРЯДА (С ПОДСЧЕТОМ ЕМКОСТИ В ОКНЕ) =================
 if (digitalRead(PIN_RELAY_CHG) == RELAY_ON) {
+float i_abs = fabs(current_A);
+// Интегрирование емкости заряда при прохождении окна (Cap End -> Cap Start)
+if (!chgWinActive && v_real >= cfg.v_win_lo && v_real < cfg.v_win_hi) {
+chgWinActive = true;
+v_chg_win_start = v_real;
+chg_As = 0;
+chg_Ws = 0;
+}
+if (chgWinActive && v_real <= cfg.v_win_hi) {
+chg_As += i_abs * dt;
+chg_Ws += v_real * i_abs * dt;
+float dV = v_real - v_chg_win_start;
+if (dV > 0.02f) {
+cap_chg_F = chg_As / dV;
+energy_chg_mWh = chg_Ws / 3.6f;
+}
+}
+// Проверка условий завершения заряда
+bool chargeFinished = false;
 if (v_real >= cfg.v_max_chg) {
 chargeFinished = true;
-} else if ((now - testStartMs > 3000) && fabs(current_A) <= cfg.i_stop_chg) {
+} else if ((now - testStartMs > 3000) && i_abs <= cfg.i_stop_chg) {
 lowCurrentTicks++;
 if (lowCurrentTicks >= 25) chargeFinished = true;
 } else {
 lowCurrentTicks = 0;
 }
-}
-if (currentMode == MODE_CHARGE && chargeFinished) {
+if (chargeFinished) {
+if (currentMode == MODE_CHARGE) {
 statusMsg = "CHARGE DONE";
 stopAll(true);
 drawUI();
-}
-else if (currentMode == MODE_ANALYZE) {
-if (analyzeStage == STAGE_CHG && chargeFinished) {
+} else if (currentMode == MODE_ANALYZE && analyzeStage == STAGE_CHG) {
 setRelays(false, false);
 analyzeStage = STAGE_REST;
 restStartMs = now;
 v_rest_start = v_real;
 statusMsg = "ANALYZE: 2.REST";
-} else if (analyzeStage == STAGE_REST && (now - restStartMs >= 5000)) {
+}
+}
+}
+// Пауза стабилизации в режиме ANALYZE
+if (currentMode == MODE_ANALYZE && analyzeStage == STAGE_REST) {
+if (now - restStartMs >= 5000) {
 v_leak_drop = max(0.0f, v_rest_start - v_real);
-measureMultiPulseESR();
+measureMechanicalRelayESR();
 analyzeStage = STAGE_DIS;
 statusMsg = "ANALYZE: 3.DISCH";
+v_before_relay = readVoltage();
+esrStepPending = true;
+relaySwitchMs = millis();
 setRelays(false, true);
 }
 }
-// Интегрирование емкости и энергии при разряде в заданном окне напряжений
+// ================= ПРОЦЕСС РАЗРЯДА (С ПОДСЧЕТОМ ЕМКОСТИ В ОКНЕ) =================
 if (digitalRead(PIN_RELAY_DIS) == RELAY_ON) {
 float i_abs = fabs(current_A);
-if (!windowActive && v_real <= cfg.v_win_hi && v_real > cfg.v_win_lo) {
-windowActive = true;
-v_win_actual_start = v_real;
-charge_As = 0;
-energy_Ws = 0;
+if (!disWinActive && v_real <= cfg.v_win_hi && v_real > cfg.v_win_lo) {
+disWinActive = true;
+v_dis_win_start = v_real;
+dis_As = 0;
+dis_Ws = 0;
 }
-if (windowActive) {
-charge_As += i_abs * dt;
-energy_Ws += v_real * i_abs * dt;
-float dV = v_win_actual_start - v_real;
+if (disWinActive) {
+dis_As += i_abs * dt;
+dis_Ws += v_real * i_abs * dt;
+float dV = v_dis_win_start - v_real;
 if (dV > 0.02f) {
-cap_F = charge_As / dV;
-energy_J = energy_Ws;
-energy_mWh = energy_Ws / 3.6f;
+cap_dis_F = dis_As / dV;
+energy_dis_J = dis_Ws;
+energy_dis_mWh = dis_Ws / 3.6f;
 }
 }
 if (v_real <= cfg.v_win_lo) {
