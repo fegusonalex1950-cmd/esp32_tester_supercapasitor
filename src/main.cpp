@@ -7,8 +7,8 @@
 // ================= ПИН-КОНФИГУРАЦИЯ (ВАШЕ ЖЕЛЕЗО) =================
 #define PIN_RELAY_CHG   1
 #define PIN_RELAY_DIS   2
-#define RELAY_ON        HIGH
-#define RELAY_OFF       LOW
+#define RELAY_ON        LOW
+#define RELAY_OFF       HIGH
 
 #define INA_SDA         7
 #define INA_SCL         15
@@ -75,10 +75,10 @@ public:
       cfg.y_min      = 0;
       cfg.y_max      = 479;
       cfg.pin_int    = CTP_INT;
-      cfg.pin_rst    = CTP_RST;
+      cfg.pin_rst    = -1;
       cfg.bus_shared = false;
       cfg.offset_rotation = 0;
-      cfg.i2c_port   = 1;
+      cfg.i2c_port   = 0;
       cfg.i2c_addr   = 0x5D; // При отсутствии отклика заменить на 0x14
       cfg.pin_sda    = CTP_SDA;
       cfg.pin_scl    = CTP_SCL;
@@ -91,7 +91,7 @@ public:
 };
 
 LGFX lcd;
-INA226 INA(0x40, &Wire);
+INA226 INA(0x40, &Wire1);
 Preferences prefs;
 
 // ================= НАСТРОЙКИ КАЛИБРОВКИ И ОКНА РАСЧЕТА =================
@@ -598,10 +598,21 @@ void setup() {
 
   loadSettings();
 
-  Wire.begin(INA_SDA, INA_SCL);
+  Wire1.begin(INA_SDA, INA_SCL);
   INA.begin();
   INA.setMaxCurrentShunt(50.0, cfg.shunt_mOhm / 1000.0f);
 
+  pinMode(CTP_SDA, INPUT_PULLUP);
+  pinMode(CTP_SCL, INPUT_PULLUP);
+  pinMode(CTP_INT, OUTPUT);
+  pinMode(CTP_RST, OUTPUT);
+  digitalWrite(CTP_RST, LOW);
+  digitalWrite(CTP_INT, LOW);
+  delay(20);
+  digitalWrite(CTP_RST, HIGH);
+  delay(10);
+  pinMode(CTP_INT, INPUT);
+  delay(60);
   lcd.init();
   lcd.setRotation(1);
   drawMainScreen();
