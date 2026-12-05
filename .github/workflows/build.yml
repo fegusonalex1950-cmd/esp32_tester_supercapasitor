@@ -1,0 +1,34 @@
+name: Build Firmware & Deploy Web Flasher
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install PlatformIO
+        run: pip install platformio
+      - name: Build Firmware
+        run: pio run
+      - name: Copy binaries to docs
+        run: |
+          cp .pio/build/esp32-s3-devkitc-1/bootloader.bin docs/
+          cp .pio/build/esp32-s3-devkitc-1/partitions.bin docs/
+          cp .pio/build/esp32-s3-devkitc-1/firmware.bin docs/
+      - name: Commit binaries
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add docs/*.bin
+          git commit -m "Update firmware binaries" || exit 0
+          git push

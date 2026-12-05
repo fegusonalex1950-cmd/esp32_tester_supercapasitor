@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <title>Прошивка тестера ионисторов ESP32-S3</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    body { font-family: sans-serif; background: #121212; color: #fff; text-align: center; padding-top: 80px; }
+    .card { background: #1e1e1e; max-width: 500px; margin: auto; padding: 30px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); }
+    esp-web-install-button { margin-top: 20px; display: inline-block; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Тестер ионисторов ESP32-S3</h1>
+    <p>Подключите плату ESP32-S3 N16R8 по USB и нажмите кнопку ниже для установки актуальной прошивки.</p>
+    <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
+  </div>
+</body>
+</html>
