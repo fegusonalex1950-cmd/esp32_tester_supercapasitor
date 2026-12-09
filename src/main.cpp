@@ -3,6 +3,7 @@
 #include <Preferences.h>
 #include <INA226.h>
 #include <LovyanGFX.hpp>
+#include <esp_task_wdt.h>
 
 // ================= НАСТРОЙКИ ПИНОВ =================
 #define PIN_RELAY_CHG   1
@@ -22,9 +23,9 @@
 #define CTP_RST         8
 #define CTP_INT         17
 
-// UART #2 для Sinilink XY6530S через MAX13487 (Auto-Direction)
-#define PSU_TX_PIN      42
-#define PSU_RX_PIN      41
+// UART #2 для Sinilink XY6530S через MAX13487 (GPIO 41 / 42)
+#define PSU_TX_PIN      41
+#define PSU_RX_PIN      42
 
 // Дисплей ST7796 (480x320)
 #define LCD_CS          14
@@ -116,11 +117,27 @@ struct Settings {
   float v_win_lo   = 1.00f;    // Нижняя граница окна замера емкости (В)
 
   // Параметры Sinilink XY6530S (Modbus RTU)
-  float psu_v_set  = 2.70f;    // Уставка напряжения БП (В)
-  float psu_i_set  = 15.00f;   // Уставка тока БП (А, до 30А)
-  uint8_t psu_id   = 1;        // Modbus Slave ID (по умолчанию 1)
+  float psu_v_set  = 2.85f;    // Потолок напряжения БП (В)
+  float psu_i_set  = 20.00f;   // Начальный ток заряда (ступень 1 до 2.0В)
+  uint8_t psu_id   = 1;        // Modbus Slave ID
   uint8_t baud_idx = 4;        // Индекс в BAUD_LIST (4 = 115200)
 } cfg;
+
+// ================= АРХИВ ИЗМЕРЕНИЙ (10 ЗАПИСЕЙ ВО FLASH) =================
+#define MAX_ARCHIVE 10
+struct ArchiveEntry {
+  uint32_t id;
+  char modeCode[5]; // CHG, DIS, ANL, ESR
+  float cap_chg;
+  float cap_dis;
+  float esr;
+  float eff;
+  uint16_t duration;
+};
+
+ArchiveEntry archiveList[MAX_ARCHIVE];
+int archiveCount = 0;
+uint32_t nextRecordId = 1;
 
 // ================= СОСТОЯНИЯ И ДАННЫЕ =================
 enum Mode { MODE_IDLE, MODE_CHARGE, MODE_DISCHARGE, MODE_ANALYZE, MODE_IR_ONLY };
@@ -128,7 +145,7 @@ enum AnalyzeStage { STAGE_NONE, STAGE_CHG, STAGE_REST, STAGE_DIS };
 
 Mode currentMode = MODE_IDLE;
 AnalyzeStage analyzeStage = STAGE_NONE;
-int activeTab = 0; // 0 = TESTER, 1 = SETUP, 2 = PSU, 3 = REPORT
+int activeTab = 0; // 0 = TEST, 1 = SETUP, 2 = PSU, 3 = REPORT, 4 = ARCH
 
 bool inaFound = false;
 bool relayFault = false;
@@ -139,6 +156,7 @@ bool psuOnline = false;
 bool psuOutputOn = false;
 float psu_out_v = 0.0f;
 float psu_out_i = 0.0f;
+int currentChargeStep = 0; // 1=(<2.0В: 20А), 2=(2.0..2.4В: 10А), 3=(2.4..2.45В: 5А), 4=(>2.45В: 2А)
 
 // Живые измерения INA226
 float v_raw = 0, v_real = 0, current_A = 0;
@@ -150,9 +168,12 @@ bool chgWinActive = false;
 double chg_As = 0, chg_Ws = 0;
 float v_chg_win_start = 0;
 
-// Счетчики РАЗРЯДА в окне
+// Счетчики РАЗРЯДА в окне + удержание 10 сек
 float cap_dis_F = 0, energy_dis_mWh = 0, energy_dis_J = 0;
 bool disWinActive = false;
+bool disWinCompleted = false;
+bool disHoldActive = false;
+unsigned long disHoldStartMs = 0;
 double dis_As = 0, dis_Ws = 0;
 float v_dis_win_start = 0;
 
@@ -161,12 +182,13 @@ float v_before_relay = 0;
 bool esrStepPending = false;
 unsigned long relaySwitchMs = 0;
 
-// Таймеры
+// Таймеры и фильтры помех
 unsigned long lastSampleMs = 0;
 unsigned long testStartMs = 0;
 unsigned long testDurationSec = 0;
 unsigned long restStartMs = 0;
 int lowCurrentTicks = 0;
+int highVoltTicks = 0;
 
 // График напряжения (220 точек)
 #define GRAPH_POINTS 220
@@ -176,6 +198,53 @@ unsigned long lastGraphMs = 0;
 
 int selectedSetupParam = 0;
 int selectedPsuParam = 0;
+
+// ================= РАБОТА С АРХИВОМ =================
+void loadArchive() {
+  prefs.begin("cap_arch", true);
+  archiveCount = prefs.getInt("cnt", 0);
+  nextRecordId = prefs.getUInt("nxt", 1);
+  if (archiveCount > MAX_ARCHIVE) archiveCount = MAX_ARCHIVE;
+  if (archiveCount > 0) {
+    prefs.getBytes("data", archiveList, sizeof(ArchiveEntry) * archiveCount);
+  }
+  prefs.end();
+}
+
+void saveArchive() {
+  prefs.begin("cap_arch", false);
+  prefs.putInt("cnt", archiveCount);
+  prefs.putUInt("nxt", nextRecordId);
+  if (archiveCount > 0) {
+    prefs.putBytes("data", archiveList, sizeof(ArchiveEntry) * archiveCount);
+  }
+  prefs.end();
+}
+
+void addArchiveRecord(const char* mCode) {
+  int limit = min(archiveCount, MAX_ARCHIVE - 1);
+  for (int i = limit; i > 0; i--) {
+    archiveList[i] = archiveList[i - 1];
+  }
+  if (archiveCount < MAX_ARCHIVE) archiveCount++;
+
+  archiveList[0].id = nextRecordId++;
+  strncpy(archiveList[0].modeCode, mCode, 4);
+  archiveList[0].modeCode[4] = '\0';
+  archiveList[0].cap_chg = cap_chg_F;
+  archiveList[0].cap_dis = cap_dis_F;
+  archiveList[0].esr = esr_mOhm;
+  archiveList[0].eff = (energy_chg_mWh > 0.01f && energy_dis_mWh > 0.01f) ? (energy_dis_mWh / energy_chg_mWh) * 100.0f : 0.0f;
+  archiveList[0].duration = (uint16_t)testDurationSec;
+
+  saveArchive();
+}
+
+void clearArchive() {
+  archiveCount = 0;
+  nextRecordId = 1;
+  saveArchive();
+}
 
 // ================= MODBUS RTU ДЛЯ SINILINK XY6530S =================
 uint16_t modbusCRC(const uint8_t* buf, size_t len) {
@@ -195,29 +264,32 @@ uint16_t modbusCRC(const uint8_t* buf, size_t len) {
 }
 
 bool modbusWriteReg(uint16_t reg, uint16_t val) {
-  while (Serial2.available()) Serial2.read();
-  uint8_t frame[8];
-  frame[0] = cfg.psu_id;
-  frame[1] = 0x06; // Write Single Register
-  frame[2] = (reg >> 8) & 0xFF;
-  frame[3] = reg & 0xFF;
-  frame[4] = (val >> 8) & 0xFF;
-  frame[5] = val & 0xFF;
-  uint16_t crc = modbusCRC(frame, 6);
-  frame[6] = crc & 0xFF;
-  frame[7] = (crc >> 8) & 0xFF;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    while (Serial2.available()) Serial2.read();
+    uint8_t frame[8];
+    frame[0] = cfg.psu_id;
+    frame[1] = 0x06;
+    frame[2] = (reg >> 8) & 0xFF;
+    frame[3] = reg & 0xFF;
+    frame[4] = (val >> 8) & 0xFF;
+    frame[5] = val & 0xFF;
+    uint16_t crc = modbusCRC(frame, 6);
+    frame[6] = crc & 0xFF;
+    frame[7] = (crc >> 8) & 0xFF;
 
-  Serial2.write(frame, 8);
-  Serial2.flush();
+    Serial2.write(frame, 8);
+    Serial2.flush();
 
-  uint8_t resp[8];
-  size_t rlen = Serial2.readBytes(resp, 8);
-  if (rlen == 8 && resp[0] == cfg.psu_id && resp[1] == 0x06) {
-    uint16_t rcrc = modbusCRC(resp, 6);
-    if ((resp[6] == (rcrc & 0xFF)) && (resp[7] == ((rcrc >> 8) & 0xFF))) {
-      psuOnline = true;
-      return true;
+    uint8_t resp[8];
+    size_t rlen = Serial2.readBytes(resp, 8);
+    if (rlen == 8 && resp[0] == cfg.psu_id && resp[1] == 0x06) {
+      uint16_t rcrc = modbusCRC(resp, 6);
+      if ((resp[6] == (rcrc & 0xFF)) && (resp[7] == ((rcrc >> 8) & 0xFF))) {
+        psuOnline = true;
+        return true;
+      }
     }
+    delay(15);
   }
   psuOnline = false;
   return false;
@@ -227,7 +299,7 @@ bool modbusReadRegs(uint16_t startReg, uint16_t count, uint16_t* outRegs) {
   while (Serial2.available()) Serial2.read();
   uint8_t frame[8];
   frame[0] = cfg.psu_id;
-  frame[1] = 0x03; // Read Holding Registers
+  frame[1] = 0x03;
   frame[2] = (startReg >> 8) & 0xFF;
   frame[3] = startReg & 0xFF;
   frame[4] = (count >> 8) & 0xFF;
@@ -256,89 +328,82 @@ bool modbusReadRegs(uint16_t startReg, uint16_t count, uint16_t* outRegs) {
   return false;
 }
 
-// Синхронизация уставок V-SET (0x0000) и I-SET (0x0001) с XY6530S
-void syncPsuSetpoints() {
-  uint16_t v_raw_reg = (uint16_t)round(cfg.psu_v_set * 100.0f); // Множитель 0.01 В
-  uint16_t i_raw_reg = (uint16_t)round(cfg.psu_i_set * 100.0f); // Множитель 0.01 А (версия 30А)
-  modbusWriteReg(0x0000, v_raw_reg);
-  delay(15);
+void setPsuCurrentLimit(float targetCurrentA) {
+  float clamped = constrain(targetCurrentA, 0.05f, 30.0f);
+  uint16_t i_raw_reg = (uint16_t)round(clamped * 100.0f);
   modbusWriteReg(0x0001, i_raw_reg);
 }
 
-// Включение / выключение выхода БП (регистр 0x0012)
+void syncPsuSetpoints(float customCurrentA = -1.0f) {
+  uint16_t v_raw_reg = (uint16_t)round(cfg.psu_v_set * 100.0f);
+float i_use = (customCurrentA > 0.0f) ? customCurrentA : cfg.psu_i_set;
+uint16_t i_raw_reg = (uint16_t)round(i_use * 100.0f);
+modbusWriteReg(0x0000, v_raw_reg);
+delay(15);
+modbusWriteReg(0x0001, i_raw_reg);
+}
 void setPsuOutput(bool on) {
-  if (modbusWriteReg(0x0012, on ? 1 : 0)) {
-    psuOutputOn = on;
-  }
+if (modbusWriteReg(0x0012, on ? 1 : 0)) {
+psuOutputOn = on;
 }
-
-// Опрос реальных показаний БП (0x0002 = VOUT, 0x0003 = IOUT, 0x0012 = ON/OFF)
+}
 void pollPsuTelemetry() {
-  uint16_t regs[4];
-  if (modbusReadRegs(0x0000, 4, regs)) {
-    psu_out_v = regs[2] * 0.01f;
-    psu_out_i = regs[3] * 0.01f;
-  }
-  uint16_t stateReg[1];
-  if (modbusReadRegs(0x0012, 1, stateReg)) {
-    psuOutputOn = (stateReg[0] == 1);
-  }
+uint16_t regs[4];
+if (modbusReadRegs(0x0000, 4, regs)) {
+psu_out_v = regs[2] * 0.01f;
+psu_out_i = regs[3] * 0.01f;
 }
-
+uint16_t stateReg[1];
+if (modbusReadRegs(0x0012, 1, stateReg)) {
+psuOutputOn = (stateReg[0] == 1);
+}
+}
 void initModbusUART() {
-  Serial2.end();
-  Serial2.begin(BAUD_LIST[cfg.baud_idx], SERIAL_8N1, PSU_RX_PIN, PSU_TX_PIN);
-  Serial2.setTimeout(50);
+Serial2.begin(BAUD_LIST[cfg.baud_idx], SERIAL_8N1, PSU_RX_PIN, PSU_TX_PIN);
+Serial2.setTimeout(60);
 }
-
 // ================= НАСТРОЙКИ ВО FLASH =================
 void loadSettings() {
-  prefs.begin("cap_tester", true);
-  cfg.shunt_mOhm = prefs.getFloat("shunt", 1.500f);
-  cfg.v_cal      = prefs.getFloat("vcal", 1.000f);
-  cfg.wire_mOhm  = prefs.getFloat("wire", 2.000f);
-  cfg.v_max_chg  = prefs.getFloat("vmax", 2.70f);
-  cfg.i_stop_chg = prefs.getFloat("istop", 0.10f);
-  cfg.v_win_hi   = prefs.getFloat("whi", 2.50f);
-  cfg.v_win_lo   = prefs.getFloat("wlo", 1.00f);
-
-  cfg.psu_v_set  = prefs.getFloat("psuv", 2.70f);
-  cfg.psu_i_set  = prefs.getFloat("psui", 15.00f);
-  cfg.psu_id     = prefs.getUChar("psuid", 1);
-  cfg.baud_idx   = prefs.getUChar("psubaud", 4);
-  if (cfg.baud_idx > 4) cfg.baud_idx = 4;
-  prefs.end();
+prefs.begin("cap_tester", true);
+cfg.shunt_mOhm = prefs.getFloat("shunt", 1.500f);
+cfg.v_cal      = prefs.getFloat("vcal", 1.000f);
+cfg.wire_mOhm  = prefs.getFloat("wire", 2.000f);
+cfg.v_max_chg  = prefs.getFloat("vmax", 2.70f);
+cfg.i_stop_chg = prefs.getFloat("istop", 0.10f);
+cfg.v_win_hi   = prefs.getFloat("whi", 2.50f);
+cfg.v_win_lo   = prefs.getFloat("wlo", 1.00f);
+cfg.psu_v_set  = prefs.getFloat("psuv", 2.85f);
+cfg.psu_i_set  = prefs.getFloat("psui", 20.00f);
+cfg.psu_id     = prefs.getUChar("psuid", 1);
+cfg.baud_idx   = prefs.getUChar("psubaud", 4);
+if (cfg.baud_idx > 4) cfg.baud_idx = 4;
+prefs.end();
 }
-
 void saveSettings() {
-  prefs.begin("cap_tester", false);
-  prefs.putFloat("shunt", cfg.shunt_mOhm);
-  prefs.putFloat("vcal", cfg.v_cal);
-  prefs.putFloat("wire", cfg.wire_mOhm);
-  prefs.putFloat("vmax", cfg.v_max_chg);
-  prefs.putFloat("istop", cfg.i_stop_chg);
-  prefs.putFloat("whi", cfg.v_win_hi);
-  prefs.putFloat("wlo", cfg.v_win_lo);
-
-  prefs.putFloat("psuv", cfg.psu_v_set);
-  prefs.putFloat("psui", cfg.psu_i_set);
-  prefs.putUChar("psuid", cfg.psu_id);
-  prefs.putUChar("psubaud", cfg.baud_idx);
-  prefs.end();
-
-  if (inaFound) {
-    INA.setMaxCurrentShunt(50.0, cfg.shunt_mOhm / 1000.0f);
-  }
-  initModbusUART();
+prefs.begin("cap_tester", false);
+prefs.putFloat("shunt", cfg.shunt_mOhm);
+prefs.putFloat("vcal", cfg.v_cal);
+prefs.putFloat("wire", cfg.wire_mOhm);
+prefs.putFloat("vmax", cfg.v_max_chg);
+prefs.putFloat("istop", cfg.i_stop_chg);
+prefs.putFloat("whi", cfg.v_win_hi);
+prefs.putFloat("wlo", cfg.v_win_lo);
+prefs.putFloat("psuv", cfg.psu_v_set);
+prefs.putFloat("psui", cfg.psu_i_set);
+prefs.putUChar("psuid", cfg.psu_id);
+prefs.putUChar("psubaud", cfg.baud_idx);
+prefs.end();
+if (inaFound) {
+INA.setMaxCurrentShunt(50.0, cfg.shunt_mOhm / 1000.0f);
 }
-
+initModbusUART();
+}
 void setRelays(bool chg, bool dis) {
-  if (chg && dis) { chg = false; dis = false; }
-  digitalWrite(PIN_RELAY_CHG, chg ? RELAY_ON : RELAY_OFF);
+if (chg && dis) { chg = false; dis = false; }
+digitalWrite(PIN_RELAY_CHG, chg ? RELAY_ON : RELAY_OFF);
 digitalWrite(PIN_RELAY_DIS, dis ? RELAY_ON : RELAY_OFF);
 }
-void stopAll(bool showReport = false) {
-// Безопасное отключение: сначала выключаем выход БП по Modbus, затем размыкаем реле
+void stopAll(bool showReport = false, const char* archiveCode = nullptr) {
 if (digitalRead(PIN_RELAY_CHG) == RELAY_ON) {
 setPsuOutput(false);
 delay(120);
@@ -347,10 +412,16 @@ setRelays(false, false);
 if (currentMode != MODE_IDLE) {
 testDurationSec = (millis() - testStartMs) / 1000;
 }
+if (archiveCode != nullptr) {
+addArchiveRecord(archiveCode);
+}
 currentMode = MODE_IDLE;
 analyzeStage = STAGE_NONE;
+currentChargeStep = 0;
 chgWinActive = false;
 disWinActive = false;
+disWinCompleted = false;
+disHoldActive = false;
 esrStepPending = false;
 if (showReport) {
 activeTab = 3;
@@ -358,15 +429,17 @@ activeTab = 3;
 }
 float readVoltage() {
 if (!inaFound) return 0.0f;
-return INA.getBusVoltage() * cfg.v_cal;
+float v = INA.getBusVoltage() * cfg.v_cal;
+if (isnan(v) || v < -0.5f || v > 40.0f) return v_raw;
+return v;
 }
 float readCurrent() {
 if (!inaFound) return 0.0f;
 float shunt_V = INA.getShuntVoltage();
 float curr = shunt_V / (cfg.shunt_mOhm / 1000.0f);
+if (isnan(curr) || fabs(curr) > 65.0f) return current_A;
 return (fabs(curr) < 0.015f) ? 0.0f : curr;
 }
-// Замер DC-ESR под механические реле (импульсы по 150 мс)
 void measureMechanicalRelayESR() {
 if (!inaFound) { statusMsg = "NO INA226"; return; }
 bool wasChg = (digitalRead(PIN_RELAY_CHG) == RELAY_ON);
@@ -376,6 +449,7 @@ delay(150);
 float sum_esr = 0;
 int valid_samples = 0;
 for (int k = 0; k < 3; k++) {
+esp_task_wdt_reset();
 float v0 = readVoltage();
 setRelays(false, true);
 delay(150);
@@ -402,21 +476,36 @@ for (int i = 1; i < GRAPH_POINTS; i++) graphData[i - 1] = graphData[i];
 graphData[GRAPH_POINTS - 1] = v;
 }
 }
-void beginChargeWithPsu() {
-// 1. Записываем уставки в БП при выключенном выходе
+int getTargetChargeStep(float v) {
+if (v >= 2.45f) return 4; // > 2.45 В -> 2.0 А
+if (v >= 2.40f) return 3; // 2.40 .. 2.45 В -> 5.0 А
+if (v >= 2.00f) return 2; // 2.00 .. 2.40 В -> 10.0 А
+return 1;                 // < 2.00 В -> Полный ток (cfg.psu_i_set, например 20.0 А)
+}
+float getStepCurrentA(int step) {
+switch (step) {
+case 1: return cfg.psu_i_set;
+case 2: return min(cfg.psu_i_set, 10.0f);
+case 3: return min(cfg.psu_i_set, 5.0f);
+case 4: return min(cfg.psu_i_set, 2.0f);
+default: return cfg.psu_i_set;
+}
+}
+void beginChargeWithPsu(float startV) {
+int initStep = getTargetChargeStep(startV);
+float initCurr = getStepCurrentA(initStep);
 setPsuOutput(false);
-syncPsuSetpoints();
-// 2. Замыкаем реле заряда на холостом ходу (без искры!)
+syncPsuSetpoints(initCurr);
 setRelays(true, false);
 delay(100);
 v_before_relay = readVoltage();
-// 3. Включаем выход БП по Modbus
 setPsuOutput(true);
+currentChargeStep = initStep;
 esrStepPending = true;
 relaySwitchMs = millis();
 }
 void startMode(Mode m) {
-stopAll(false);
+stopAll(false, nullptr);
 if (!inaFound) { statusMsg = "NO INA226!"; return; }
 delay(250);
 if (fabs(readCurrent()) > 0.05f) {
@@ -433,6 +522,7 @@ return;
 esr_mOhm = 0; v_leak_drop = 0;
 graphCount = 0;
 lowCurrentTicks = 0;
+highVoltTicks = 0;
 testStartMs = millis();
 lastSampleMs = millis();
 lastGraphMs = 0;
@@ -440,14 +530,17 @@ if (m == MODE_IR_ONLY) {
 statusMsg = "MEASURING ESR...";
 measureMechanicalRelayESR();
 statusMsg = "ESR DONE";
+testDurationSec = 1;
+addArchiveRecord("ESR");
 activeTab = 3;
 } else if (m == MODE_CHARGE) {
 cap_chg_F = 0; energy_chg_mWh = 0; chg_As = 0; chg_Ws = 0; chgWinActive = false;
 currentMode = MODE_CHARGE;
-statusMsg = "CHARGING...";
-beginChargeWithPsu();
+beginChargeWithPsu(v_check);
+statusMsg = "CHG STEP " + String(currentChargeStep);
 } else if (m == MODE_DISCHARGE) {
-cap_dis_F = 0; energy_dis_mWh = 0; energy_dis_J = 0; dis_As = 0; dis_Ws = 0; disWinActive = false;
+cap_dis_F = 0; energy_dis_mWh = 0; energy_dis_J = 0; dis_As = 0; dis_Ws = 0;
+disWinActive = false; disWinCompleted = false; disHoldActive = false;
 v_before_relay = v_check;
 esrStepPending = true;
 relaySwitchMs = millis();
@@ -456,11 +549,12 @@ statusMsg = "DISCHARGING...";
 setRelays(false, true);
 } else if (m == MODE_ANALYZE) {
 cap_chg_F = 0; energy_chg_mWh = 0; chg_As = 0; chg_Ws = 0; chgWinActive = false;
-cap_dis_F = 0; energy_dis_mWh = 0; energy_dis_J = 0; dis_As = 0; dis_Ws = 0; disWinActive = false;
+cap_dis_F = 0; energy_dis_mWh = 0; energy_dis_J = 0; dis_As = 0; dis_Ws = 0;
+disWinActive = false; disWinCompleted = false; disHoldActive = false;
 currentMode = MODE_ANALYZE;
 analyzeStage = STAGE_CHG;
-statusMsg = "ANALYZE: 1.CHG";
-beginChargeWithPsu();
+beginChargeWithPsu(v_check);
+statusMsg = "ANL 1.CHG S" + String(currentChargeStep);
 }
 }
 // ================= ОТРИСОВКА ИНТЕРФЕЙСА =================
@@ -493,11 +587,11 @@ lcd.drawLine(x0, y0, x1, y1, TFT_YELLOW);
 }
 void drawUI() {
 lcd.fillScreen(TFT_BLACK);
-// 4 верхние вкладки
-drawButton(5,   5, 112, 34, "TESTER", activeTab == 0 ? TFT_BLUE : TFT_DARKGREY);
-drawButton(123, 5, 112, 34, "SETUP",  activeTab == 1 ? TFT_BLUE : TFT_DARKGREY);
-drawButton(241, 5, 112, 34, "PSU",    activeTab == 2 ? TFT_BLUE : TFT_DARKGREY);
-drawButton(359, 5, 116, 34, "REPORT", activeTab == 3 ? TFT_BLUE : TFT_DARKGREY);
+drawButton(4,   5, 88, 34, "TEST",   activeTab == 0 ? TFT_BLUE : TFT_DARKGREY);
+drawButton(98,  5, 88, 34, "SETUP",  activeTab == 1 ? TFT_BLUE : TFT_DARKGREY);
+drawButton(192, 5, 88, 34, "PSU",    activeTab == 2 ? TFT_BLUE : TFT_DARKGREY);
+drawButton(286, 5, 92, 34, "REPORT", activeTab == 3 ? TFT_BLUE : TFT_DARKGREY);
+drawButton(384, 5, 92, 34, "ARCH",   activeTab == 4 ? TFT_BLUE : TFT_DARKGREY);
 if (activeTab == 0) {
 lcd.drawRect(5, 48, 230, 135, TFT_DARKGREY);
 drawGraphBox();
@@ -539,11 +633,10 @@ drawButton(400, 156, 75, 45, "+0.001", TFT_DARKGREY);
 drawButton(320, 215, 155, 92, "SAVE TO FLASH", TFT_DARKGREEN);
 }
 else if (activeTab == 2) {
-// Вкладка управления Sinilink XY6530S по Modbus RTU
 lcd.drawRect(5, 48, 305, 48, TFT_DARKGREY);
 const char* pNames[4] = {
 "1. PSU V-Set (V):",
-"2. PSU I-Set (A):",
+"2. PSU Max I (A):",
 "3. Modbus ID:",
 "4. Baud Rate:"
 };
@@ -562,14 +655,12 @@ else if (i == 2) snprintf(buf, sizeof(buf), "%d", cfg.psu_id);
 else snprintf(buf, sizeof(buf), "%lu", BAUD_LIST[cfg.baud_idx]);
 lcd.drawString(buf, 195, y);
 }
-// Кнопки регулировки параметров БП
 drawButton(320, 48,  70, 48, "-1.0", TFT_DARKGREY);
 drawButton(400, 48,  75, 48, "+1.0", TFT_DARKGREY);
 drawButton(320, 104, 70, 48, "-0.1", TFT_DARKGREY);
 drawButton(400, 104, 75, 48, "+0.1", TFT_DARKGREY);
 drawButton(320, 160, 70, 48, "-0.01", TFT_DARKGREY);
 drawButton(400, 160, 75, 48, "+0.01", TFT_DARKGREY);
-// Нижние кнопки управления выходом БП и записью по Modbus
 drawButton(5,   252, 225, 60, psuOutputOn ? "PSU OUT: ON" : "PSU OUT: OFF", psuOutputOn ? TFT_GREEN : 0x8000);
 drawButton(240, 252, 235, 60, "SAVE & SEND TO PSU", TFT_DARKGREEN);
 }
@@ -601,6 +692,35 @@ lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
 lcd.drawString(buf, 18, 210);
 drawButton(5, 250, 470, 62, "BACK TO TESTER", TFT_BLUE);
 }
+else if (activeTab == 4) {
+lcd.drawRect(5, 46, 470, 212, TFT_DARKGREY);
+lcd.setTextDatum(TL_DATUM);
+lcd.setFont(&fonts::FreeSans9pt7b);
+lcd.setTextColor(TFT_CYAN, TFT_BLACK);
+lcd.drawString("#  MODE   C_chg    C_dis    ESR    EFF   TIME", 12, 50);
+lcd.drawFastHLine(6, 70, 468, TFT_DARKGREY);
+if (archiveCount == 0) {
+lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+lcd.drawString("Archive is empty. Complete a test to log data.", 55, 140);
+} else {
+for (int i = 0; i < archiveCount && i < 9; i++) {
+int y = 75 + i * 20;
+char row[80];
+snprintf(row, sizeof(row), "%-2lu %-4s %6.1fF  %6.1fF %5.1fmR %4.0f%%  %3us",
+archiveList[i].id % 100,
+archiveList[i].modeCode,
+archiveList[i].cap_chg,
+archiveList[i].cap_dis,
+archiveList[i].esr,
+archiveList[i].eff,
+archiveList[i].duration);
+lcd.setTextColor((i == 0) ? TFT_GREEN : TFT_WHITE, TFT_BLACK);
+lcd.drawString(row, 12, y);
+}
+}
+drawButton(5,   264, 225, 48, "CLEAR ARCHIVE", 0x8000);
+drawButton(240, 264, 235, 48, "BACK TO TESTER", TFT_BLUE);
+}
 }
 void updateLiveValues() {
 char buf[56];
@@ -624,7 +744,6 @@ lcd.setTextColor(relayFault ? TFT_RED : TFT_WHITE, TFT_BLACK);
 snprintf(buf, sizeof(buf), "%s            ", statusMsg.c_str());
 lcd.drawString(buf, 12, 162);
 } else if (activeTab == 2) {
-// Живые данные с дисплея XY6530S во вкладке PSU
 lcd.setTextDatum(ML_DATUM);
 lcd.setFont(&fonts::FreeSans9pt7b);
 lcd.setTextColor(psuOnline ? TFT_GREEN : TFT_RED, TFT_BLACK);
@@ -657,10 +776,9 @@ drawUI();
 void handleTouch() {
 uint16_t x, y;
 if (!lcd.getTouch(&x, &y)) return;
-// Переключение между 4 вкладками
 if (y < 42) {
-int newTab = x / 120;
-if (newTab > 3) newTab = 3;
+int newTab = x / 96;
+if (newTab > 4) newTab = 4;
 if (activeTab != newTab) {
 activeTab = newTab;
 if (activeTab == 2) pollPsuTelemetry();
@@ -677,7 +795,7 @@ else if (x < 360) startMode(MODE_ANALYZE);
 else startMode(MODE_IR_ONLY);
 drawUI();
 } else if (y >= 250) {
-stopAll(false);
+stopAll(false, nullptr);
 relayFault = false;
 statusMsg = "STOPPED";
 drawUI();
@@ -727,6 +845,17 @@ activeTab = 0;
 drawUI();
 }
 }
+else if (activeTab == 4) {
+if (y >= 264) {
+if (x < 235) {
+clearArchive();
+drawUI();
+} else {
+activeTab = 0;
+drawUI();
+}
+}
+}
 delay(180);
 }
 void setup() {
@@ -734,7 +863,10 @@ Serial.begin(115200);
 pinMode(PIN_RELAY_CHG, OUTPUT);
 pinMode(PIN_RELAY_DIS, OUTPUT);
 setRelays(false, false);
+// Подключаем стандартный сторожевой таймер без сброса периферии ядра
+esp_task_wdt_add(NULL);
 loadSettings();
+loadArchive();
 initModbusUART();
 pinMode(CTP_SDA, INPUT_PULLUP);
 pinMode(CTP_SCL, INPUT_PULLUP);
@@ -743,6 +875,7 @@ lcd.setRotation(1);
 pinMode(INA_SDA, INPUT_PULLUP);
 pinMode(INA_SCL, INPUT_PULLUP);
 Wire1.begin(INA_SDA, INA_SCL, 400000);
+Wire1.setTimeOut(30);
 Wire1.beginTransmission(0x40);
 if (Wire1.endTransmission() == 0) {
 inaFound = true;
@@ -757,9 +890,11 @@ pollPsuTelemetry();
 drawUI();
 }
 void loop() {
+esp_task_wdt_reset();
 handleTouch();
 unsigned long now = millis();
 float dt = (now - lastSampleMs) / 1000.0f;
+if (dt > 1.0f || dt < 0.0f) dt = 0.05f;
 lastSampleMs = now;
 v_raw = readVoltage();
 current_A = readCurrent();
@@ -773,16 +908,25 @@ float r_tot_mOhm = (dv / i_abs) * 1000.0f;
 esr_mOhm = max(0.0f, r_tot_mOhm - cfg.wire_mOhm);
 }
 }
-// Компенсация падения на проводах с учетом реального знака тока
+// Компенсация падения на проводах с учетом знака тока
 v_real = v_raw + current_A * (cfg.wire_mOhm / 1000.0f);
 if (currentMode != MODE_IDLE && (now - lastGraphMs >= 500)) {
 lastGraphMs = now;
 pushGraphPoint(v_real);
 if (activeTab == 0) drawGraphBox();
 }
-// ================= ПРОЦЕСС ЗАРЯДА =================
+// ================= МНОГОСТУПЕНЧАТЫЙ ПРОЦЕСС ЗАРЯДА =================
 if (digitalRead(PIN_RELAY_CHG) == RELAY_ON) {
 float i_abs = fabs(current_A);
+int neededStep = getTargetChargeStep(v_real);
+if (neededStep > currentChargeStep) {
+currentChargeStep = neededStep;
+float nextI = getStepCurrentA(currentChargeStep);
+setPsuCurrentLimit(nextI);
+statusMsg = (currentMode == MODE_ANALYZE)
+? ("ANL CHG S" + String(currentChargeStep) + " " + String((int)nextI) + "A")
+: ("CHG S" + String(currentChargeStep) + " -> " + String((int)nextI) + "A");
+}
 if (!chgWinActive && v_real >= cfg.v_win_lo && v_real < cfg.v_win_hi) {
 chgWinActive = true;
 v_chg_win_start = v_real;
@@ -800,17 +944,21 @@ energy_chg_mWh = chg_Ws / 3.6f;
 }
 bool chargeFinished = false;
 if (v_real >= cfg.v_max_chg) {
-chargeFinished = true;
-} else if ((now - testStartMs > 3000) && i_abs <= cfg.i_stop_chg) {
+highVoltTicks++;
+if (highVoltTicks >= 5) chargeFinished = true;
+} else {
+highVoltTicks = 0;
+}
+if ((now - testStartMs > 5000) && (v_real >= cfg.v_max_chg - 0.15f) && i_abs <= cfg.i_stop_chg) {
 lowCurrentTicks++;
-if (lowCurrentTicks >= 25) chargeFinished = true;
+if (lowCurrentTicks >= 50) chargeFinished = true;
 } else {
 lowCurrentTicks = 0;
 }
 if (chargeFinished) {
 if (currentMode == MODE_CHARGE) {
 statusMsg = "CHARGE DONE";
-stopAll(true);
+stopAll(true, "CHG");
 drawUI();
 } else if (currentMode == MODE_ANALYZE && analyzeStage == STAGE_CHG) {
 setPsuOutput(false);
@@ -836,16 +984,16 @@ relaySwitchMs = millis();
 setRelays(false, true);
 }
 }
-// ================= ПРОЦЕСС РАЗРЯДА =================
+// ================= ПРОЦЕСС РАЗРЯДА + УДЕРЖАНИЕ 10 СЕКУНД =================
 if (digitalRead(PIN_RELAY_DIS) == RELAY_ON) {
 float i_abs = fabs(current_A);
-if (!disWinActive && v_real <= cfg.v_win_hi && v_real > cfg.v_win_lo) {
+if (!disWinActive && !disWinCompleted && v_real <= cfg.v_win_hi && v_real > cfg.v_win_lo) {
 disWinActive = true;
 v_dis_win_start = v_real;
 dis_As = 0;
 dis_Ws = 0;
 }
-if (disWinActive) {
+if (disWinActive && !disWinCompleted) {
 dis_As += i_abs * dt;
 dis_Ws += v_real * i_abs * dt;
 float dV = v_dis_win_start - v_real;
@@ -855,13 +1003,22 @@ energy_dis_J = dis_Ws;
 energy_dis_mWh = dis_Ws / 3.6f;
 }
 }
-if (v_real <= cfg.v_win_lo) {
+if (!disHoldActive && v_real <= cfg.v_win_lo) {
+disWinCompleted = true;
+disHoldActive = true;
+disHoldStartMs = now;
+}
+if (disHoldActive) {
+unsigned long elapsedHold = (now - disHoldStartMs) / 1000;
+if (elapsedHold < 10) {
+statusMsg = "HOLD DISCH: " + String(10 - elapsedHold) + "s";
+} else {
 statusMsg = "TEST COMPLETE";
-stopAll(true);
+stopAll(true, (currentMode == MODE_ANALYZE) ? "ANL" : "DIS");
 drawUI();
 }
 }
-// Периодический опрос БП XY6530S, когда открыта вкладка PSU
+}
 static unsigned long lastPsuPollMs = 0;
 if (activeTab == 2 && (now - lastPsuPollMs > 800)) {
 lastPsuPollMs = now;
